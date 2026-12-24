@@ -18,6 +18,10 @@ class Settings(BaseSettings):
 
     weights_api_url: str = "https://www.placidway.com/ai_tools/matching/weightage.php"
     weights_cache_ttl_seconds: int = 60
+
+    treatments_api_url: str = "https://www.placidway.com/ai_tools/api/all_treatments.php"
+    treatments_cache_ttl_seconds: int = 3600
+
     match_cache_ttl_seconds: int = 900
 
 

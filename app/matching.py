@@ -1,6 +1,7 @@
 import hashlib
 import json
 import random
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import psycopg
@@ -8,6 +9,7 @@ import psycopg
 from app.cache import cache_get, cache_set
 from app.config import settings
 from app.llm import CATEGORIES, embed_texts, extract_intent_llm, rank_candidates_with_llm
+from app.treatments import get_treatment_taxonomy
 from app.weights import get_matching_weights
 
 AGREEMENT_SCORES: Dict[str, float] = {
@@ -104,7 +106,7 @@ def _format_output_item(c: Dict[str, Any], fit_score: float) -> Dict[str, Any]:
         "center_name": c["name"],
         "url": c["url"],
         "thumbnail": c["thumbnail"],
-        "overview": c["overview"],
+        "description": c["overview"],
         "city": c["city"],
         "country": c["country"],
         "agreement_type": c["agreement_type"],
@@ -113,8 +115,9 @@ def _format_output_item(c: Dict[str, Any], fit_score: float) -> Dict[str, Any]:
 
 
 def _load_catalog_options(cur: psycopg.Cursor) -> Tuple[List[str], List[str], List[str]]:
+    api_categories, _, _ = get_treatment_taxonomy()
     cur.execute("SELECT DISTINCT treatment_name FROM provider_treatments WHERE treatment_name <> ''")
-    categories = sorted(set(CATEGORIES) | {r[0] for r in cur.fetchall()})
+    categories = sorted(set(CATEGORIES) | set(api_categories) | {r[0] for r in cur.fetchall()})
 
     cur.execute("SELECT DISTINCT city FROM providers WHERE city <> ''")
     cities = [r[0] for r in cur.fetchall()]
@@ -122,6 +125,32 @@ def _load_catalog_options(cur: psycopg.Cursor) -> Tuple[List[str], List[str], Li
     cur.execute("SELECT DISTINCT country FROM providers WHERE country <> ''")
     countries = [r[0] for r in cur.fetchall()]
     return categories, cities, countries
+
+
+def _resolve_subtreatment_from_query(
+    query_text: str,
+    subtreatments_by_category: Dict[str, List[str]],
+    parent_by_sub: Dict[str, str],
+) -> Optional[Tuple[str, str]]:
+    if not query_text or not parent_by_sub:
+        return None
+
+    canonical_sub: Dict[str, str] = {}
+    for subs in subtreatments_by_category.values():
+        for s in subs:
+            canonical_sub.setdefault(s.lower(), s)
+
+    q_lower = query_text.lower()
+    for sub_lower in sorted(parent_by_sub.keys(), key=len, reverse=True):
+        if len(sub_lower) < 4:
+            continue
+        pattern = r"(?<!\w)" + re.escape(sub_lower) + r"(?!\w)"
+        if re.search(pattern, q_lower):
+            sub_label = canonical_sub.get(sub_lower, sub_lower.title())
+            parent_label = parent_by_sub[sub_lower]
+            return parent_label, sub_label
+
+    return None
 
 
 def _score_deterministically(
@@ -194,7 +223,7 @@ def _score_deterministically(
 
 
 def match_clinics(payload: Dict[str, Any]) -> Dict[str, Any]:
-    cache_key = "match_v2:" + hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    cache_key = "match_v3:" + hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
     cached = cache_get(cache_key)
     if isinstance(cached, dict):
         return cached
@@ -221,6 +250,22 @@ def match_clinics(payload: Dict[str, Any]) -> Dict[str, Any]:
                     "budget": {"value": None, "confidence": 0.0},
                     "timing": {"value": None, "confidence": 0.0},
                     "language": {"value": payload.get("language") or "en", "confidence": 1.0},
+                }
+
+            _, subs_by_cat, parent_by_sub = get_treatment_taxonomy()
+            req_sub_val = (intent["sub_treatment"].get("value") or "").strip()
+            req_treat_val = (intent["treatment"].get("value") or "").strip()
+
+            if not req_sub_val and query_text:
+                resolved = _resolve_subtreatment_from_query(query_text, subs_by_cat, parent_by_sub)
+                if resolved is not None:
+                    parent_label, sub_label = resolved
+                    intent["sub_treatment"] = {"value": sub_label, "confidence": 0.95}
+                    intent["treatment"] = {"value": parent_label, "confidence": 0.95}
+            elif req_sub_val and not req_treat_val and req_sub_val.lower() in parent_by_sub:
+                intent["treatment"] = {
+                    "value": parent_by_sub[req_sub_val.lower()],
+                    "confidence": 0.95,
                 }
 
             req_treatment = (intent["treatment"].get("value") or "").strip()
@@ -254,7 +299,7 @@ def match_clinics(payload: Dict[str, Any]) -> Dict[str, Any]:
                     p.id, p.name, p.type, p.city, p.country, p.url,
                     p.agreement_type, p.response_rate, p.thumbnail, p.overview, pe.embedding
                 ORDER BY content_score DESC NULLS LAST
-                LIMIT 100
+                LIMIT 50
                 """,
                 (vec_literal,),
             )
