@@ -180,7 +180,7 @@ def sync_clinics_daily(rows: List[Dict[str, Any]]) -> Dict[str, int]:
                 if not provider_id:
                     continue
 
-                name = clean_html(row.get("title") or row.get("center_name") or row.get("name") or ""),
+                name = clean_html(row.get("title") or row.get("center_name") or row.get("name") or "")
                 provider_type = clean_html(row.get("type") or "clinic") or "clinic"
                 city = clean_city(row.get("city") or "")
                 country = clean_html(row.get("country") or "")
