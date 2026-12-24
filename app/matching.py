@@ -299,7 +299,7 @@ def match_clinics(payload: Dict[str, Any]) -> Dict[str, Any]:
                     p.id, p.name, p.type, p.city, p.country, p.url,
                     p.agreement_type, p.response_rate, p.thumbnail, p.overview, pe.embedding
                 ORDER BY content_score DESC NULLS LAST
-                LIMIT 50
+                LIMIT 100
                 """,
                 (vec_literal,),
             )
