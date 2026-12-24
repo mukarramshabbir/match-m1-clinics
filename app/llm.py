@@ -221,8 +221,8 @@ class RankedClinicDecision(BaseModel):
     )
     treatment_score: float = Field(description="0 to 100 clinical relevance score for the user's exact query.")
     location_score: float = Field(description="0 to 100 location match score.")
-    reasons: List[str] = Field(description="1 to 3 concise, factual reasons why this clinic matches or differs.")
-    difference: Optional[str] = Field(default=None, description="Short note if not an exact match, else null.")
+    #reasons: List[str] = Field(description="1 to 3 concise, factual reasons why this clinic matches or differs.")
+    #difference: Optional[str] = Field(default=None, description="Short note if not an exact match, else null.")
 
 
 class LLMRankingResult(BaseModel):

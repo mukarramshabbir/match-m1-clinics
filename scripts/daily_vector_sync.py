@@ -1,281 +1,229 @@
-import hashlib
-import json
+import argparse
 import logging
-import os
-import re
-from html import unescape
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List
 
 import httpx
 import psycopg
 
+from app.cache import cache_delete, cache_set
 from app.config import settings
 from app.llm import embed_texts
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-)
 logger = logging.getLogger("daily_vector_sync")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+DATA_VERSION_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
+EMBED_BATCH_SIZE = 32
 
 
-def repair_mojibake(text: Optional[str]) -> str:
-    if not text:
-        return ""
-    s = str(text)
-    if any(marker in s for marker in ("Ã", "Â", "â€", "â")):
-        for enc in ("latin1", "cp1252"):
-            try:
-                fixed = s.encode(enc).decode("utf-8")
-                if fixed != s:
-                    s = fixed
-                    break
-            except Exception:
-                continue
-    return unescape(s).strip()
+def _extract_treatments(record: Dict[str, Any]) -> List[str]:
+    names: List[str] = []
+    for key in (
+        "treatments",
+        "treatment_categories",
+        "categories",
+        "subtreatments",
+        "sub_treatments",
+    ):
+        val = record.get(key)
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict):
+                    t = str(item.get("name") or item.get("treatment") or "").strip()
+                else:
+                    t = str(item or "").strip()
+                if t:
+                    names.append(t)
+
+    seen = set()
+    unique: List[str] = []
+    for n in names:
+        low = n.lower()
+        if low not in seen:
+            seen.add(low)
+            unique.append(n)
+    return unique
 
 
-def clean_html(raw: Any) -> str:
-    if raw is None:
-        return ""
-    text = repair_mojibake(str(raw))
-    text = re.sub(r"<script[^>]*>.*?</script>", " ", text, flags=re.S | re.I)
-    text = re.sub(r"<style[^>]*>.*?</style>", " ", text, flags=re.S | re.I)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+def _build_embedding_text(record: Dict[str, Any], treatments: List[str]) -> str:
+    parts = [
+        str(record.get("name") or record.get("center_name") or "").strip(),
+        str(record.get("type") or "clinic").strip(),
+        str(record.get("city") or "").strip(),
+        str(record.get("country") or "").strip(),
+        ", ".join(treatments),
+        str(record.get("overview") or record.get("description") or "").strip(),
+        str(record.get("about") or "").strip(),
+    ]
+    return "\n".join(p for p in parts if p)
 
 
-def clean_city(raw: Any) -> str:
-    city = clean_html(raw)
-    city = re.sub(r"\s*\([^)]*\)\s*$", "", city).strip()
-    return city
+def _fetch_page(client: httpx.Client, page: int, per_page: int) -> List[Dict[str, Any]]:
+    resp = client.get(
+        settings.clinics_sync_url,
+        params={"page": page, "per_page": per_page},
+    )
+    resp.raise_for_status()
+    payload = resp.json()
 
-
-def _extract_page_items(payload: Any) -> List[Dict[str, Any]]:
     if isinstance(payload, list):
-        return [r for r in payload if isinstance(r, dict)]
+        return payload
     if isinstance(payload, dict):
-        for key in ("data", "clinics", "items", "results", "providers"):
-            val = payload.get(key)
-            if isinstance(val, list):
-                return [r for r in val if isinstance(r, dict)]
+        for key in ("data", "clinics", "providers", "results"):
+            if isinstance(payload.get(key), list):
+                return payload[key]
     return []
 
 
-def fetch_clinics_paginated(
-    url: Optional[str] = None,
-    api_key: Optional[str] = None,
-    per_page: Optional[int] = None,
-) -> List[Dict[str, Any]]:
-    target_url = (url or os.getenv("CLINICS_SYNC_URL") or settings.clinics_sync_url).strip()
-    target_key = (
-        api_key
-        if api_key is not None
-        else (os.getenv("CLINICS_SYNC_API_KEY") or settings.clinics_sync_api_key)
-    ).strip()
-    page_size = int(
-        per_page
-        if per_page is not None
-        else (os.getenv("CLINICS_SYNC_PER_PAGE") or settings.clinics_sync_per_page)
-    )
-
-    headers: Dict[str, str] = {}
-    if target_key:
-        headers["X-API-Key"] = target_key
-
-    all_rows: List[Dict[str, Any]] = []
-    page = 1
-
-    logger.info("Fetching clinics from %s (per_page=%s)", target_url, page_size)
-    with httpx.Client(timeout=120.0, headers=headers) as client:
-        while True:
-            resp = client.get(target_url, params={"page": page, "per_page": page_size})
-            resp.raise_for_status()
-            payload = resp.json()
-
-            items = _extract_page_items(payload)
-            if not items:
-                break
-
-            all_rows.extend(items)
-            logger.info("Fetched page %s: %s rows (cumulative: %s)", page, len(items), len(all_rows))
-
-            meta = payload.get("meta", {}) if isinstance(payload, dict) else {}
-            if not isinstance(meta, dict):
-                meta = {}
-
-            total_pages = meta.get("total_pages") or meta.get("last_page")
-            has_more = meta.get("has_more") if "has_more" in meta else meta.get("has_next")
-
-            if has_more is False:
-                break
-            if total_pages is not None and page >= int(total_pages):
-                break
-            if total_pages is None and has_more is None and len(items) < page_size:
-                break
-
-            page += 1
-
-    return all_rows
+def _embed_in_batches(texts: List[str], batch_size: int = EMBED_BATCH_SIZE) -> List[List[float]]:
+    vectors: List[List[float]] = []
+    for i in range(0, len(texts), batch_size):
+        chunk = texts[i : i + batch_size]
+        vectors.extend(embed_texts(chunk))
+    return vectors
 
 
-def _extract_treatments(row: Dict[str, Any]) -> List[str]:
-    raw = row.get("treatments") or row.get("treatment_categories") or row.get("categories") or []
-    names: List[str] = []
-    if isinstance(raw, list):
-        for item in raw:
-            if isinstance(item, dict):
-                val = clean_html(item.get("name") or item.get("title") or item.get("treatment_name") or "")
-            else:
-                val = clean_html(item)
-            if val:
-                names.append(val)
-    elif isinstance(raw, str):
-        for part in re.split(r"[,;|]", raw):
-            val = clean_html(part)
-            if val:
-                names.append(val)
-    return sorted(set(names))
+def _upsert_batch(conn: psycopg.Connection, records: List[Dict[str, Any]]) -> None:
+    if not records:
+        return
 
+    parsed: List[Dict[str, Any]] = []
+    texts: List[str] = []
 
-def build_embedding_document(row: Dict[str, Any], treatments: List[str]) -> str:
-    parts = [
-        clean_html(row.get("title") or row.get("center_name") or row.get("name") or ""),
-        clean_city(row.get("city") or ""),
-        clean_html(row.get("country") or ""),
-        ", ".join(treatments),
-        clean_html(row.get("overview") or "")[:1200],
-        clean_html(row.get("about") or row.get("description") or "")[:1200],
-    ]
-    return "\n".join(p for p in parts if p).strip()
+    for rec in records:
+        pid = str(rec.get("id") or "").strip()
+        if not pid:
+            continue
 
+        treatments = _extract_treatments(rec)
+        overview = rec.get("overview") if rec.get("overview") is not None else rec.get("description")
+        response_rate = rec.get("response_rate")
+        try:
+            response_rate_val = float(response_rate) if response_rate is not None and response_rate != "" else None
+        except (TypeError, ValueError):
+            response_rate_val = None
 
-def _parse_response_rate(row: Dict[str, Any]) -> float:
-    for key in ("response_score", "response_rate", "responseRate"):
-        val = row.get(key)
-        if val is not None and str(val).strip() != "":
-            try:
-                return max(0.0, min(100.0, float(val)))
-            except ValueError:
-                pass
-    return 70.0
+        row = {
+            "id": pid,
+            "name": str(rec.get("name") or rec.get("center_name") or "").strip(),
+            "type": str(rec.get("type") or "clinic").strip(),
+            "city": str(rec.get("city") or "").strip(),
+            "country": str(rec.get("country") or "").strip(),
+            "url": str(rec.get("url") or "").strip(),
+            "agreement_type": str(rec.get("agreement_type") or "Basic").strip(),
+            "response_rate": response_rate_val,
+            "thumbnail": "" if rec.get("thumbnail") is None else str(rec.get("thumbnail")),
+            "overview": "" if overview is None else str(overview),
+            "treatments": treatments,
+            "embed_text": _build_embedding_text(rec, treatments),
+        }
+        parsed.append(row)
+        texts.append(row["embed_text"])
 
+    if not parsed:
+        return
 
-def sync_clinics_daily(rows: List[Dict[str, Any]]) -> Dict[str, int]:
-    total = len(rows)
-    embedded_count = 0
-    skipped_count = 0
+    embeddings = _embed_in_batches(texts)
 
-    pending_docs: List[tuple[str, str, str]] = []
+    with conn.cursor() as cur:
+        for row, vec in zip(parsed, embeddings):
+            vec_literal = "[" + ",".join(f"{x:.6f}" for x in vec) + "]"
 
-    with psycopg.connect(settings.database_url) as conn:
-        with conn.cursor() as cur:
-            # Fetch existing hashes so we only embed changed clinics
-            cur.execute("SELECT provider_id, content_hash FROM provider_embeddings")
-            existing_hashes = {str(r[0]): r[1] for r in cur.fetchall()}
+            cur.execute(
+                """
+                INSERT INTO providers (
+                    id, name, type, city, country, url, agreement_type,
+                    response_rate, thumbnail, overview, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (id) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    type = EXCLUDED.type,
+                    city = EXCLUDED.city,
+                    country = EXCLUDED.country,
+                    url = EXCLUDED.url,
+                    agreement_type = EXCLUDED.agreement_type,
+                    response_rate = EXCLUDED.response_rate,
+                    thumbnail = EXCLUDED.thumbnail,
+                    overview = EXCLUDED.overview,
+                    updated_at = NOW()
+                """,
+                (
+                    row["id"],
+                    row["name"],
+                    row["type"],
+                    row["city"],
+                    row["country"],
+                    row["url"],
+                    row["agreement_type"],
+                    row["response_rate"],
+                    row["thumbnail"],
+                    row["overview"],
+                ),
+            )
 
-            for row in rows:
-                provider_id = str(row.get("id") or row.get("provider_id") or "").strip()
-                if not provider_id:
-                    continue
-
-                name = clean_html(row.get("title") or row.get("center_name") or row.get("name") or "")
-                provider_type = clean_html(row.get("type") or "clinic") or "clinic"
-                city = clean_city(row.get("city") or "")
-                country = clean_html(row.get("country") or "")
-                profile_url = str(row.get("url") or row.get("profile_url") or "").strip()
-                agreement_type = clean_html(row.get("agreement_type") or "Basic") or "Basic"
-                response_rate = _parse_response_rate(row)
-
-                # Keep thumbnail and overview verbatim as returned by the upstream API
-                raw_thumbnail = "" if row.get("thumbnail") is None else str(row.get("thumbnail"))
-                raw_overview = "" if row.get("overview") is None else str(row.get("overview"))
-
+            cur.execute("DELETE FROM provider_treatments WHERE provider_id = %s", (row["id"],))
+            for t_name in row["treatments"]:
                 cur.execute(
-                    """
-                    INSERT INTO providers (
-                        id, name, type, city, country, url, agreement_type, response_rate, thumbnail, overview
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (id) DO UPDATE SET
-                        name = EXCLUDED.name,
-                        type = EXCLUDED.type,
-                        city = EXCLUDED.city,
-                        country = EXCLUDED.country,
-                        url = EXCLUDED.url,
-                        agreement_type = EXCLUDED.agreement_type,
-                        response_rate = EXCLUDED.response_rate,
-                        thumbnail = EXCLUDED.thumbnail,
-                        overview = EXCLUDED.overview
-                    """,
-                    (
-                        provider_id,
-                        name,
-                        provider_type,
-                        city,
-                        country,
-                        profile_url,
-                        agreement_type,
-                        response_rate,
-                        raw_thumbnail,
-                        raw_overview,
-                    ),
+                    "INSERT INTO provider_treatments (provider_id, treatment_name) VALUES (%s, %s)",
+                    (row["id"], t_name),
                 )
 
-                treatments = _extract_treatments(row)
-                cur.execute("DELETE FROM provider_treatments WHERE provider_id = %s", (provider_id,))
-                for t_name in treatments:
-                    cur.execute(
-                        """
-                        INSERT INTO provider_treatments (provider_id, treatment_name)
-                        VALUES (%s, %s)
-                        ON CONFLICT DO NOTHING
-                        """,
-                        (provider_id, t_name),
-                    )
+            cur.execute(
+                """
+                INSERT INTO provider_embeddings (provider_id, embedding, updated_at)
+                VALUES (%s, %s::vector, NOW())
+                ON CONFLICT (provider_id) DO UPDATE SET
+                    embedding = EXCLUDED.embedding,
+                    updated_at = NOW()
+                """,
+                (row["id"], vec_literal),
+            )
 
-                doc = build_embedding_document(row, treatments)
-                doc_hash = hashlib.sha256(doc.encode("utf-8")).hexdigest()
+    conn.commit()
 
-                if existing_hashes.get(provider_id) == doc_hash:
-                    skipped_count += 1
-                else:
-                    pending_docs.append((provider_id, doc, doc_hash))
 
-            batch_size = 50
-            for i in range(0, len(pending_docs), batch_size):
-                batch = pending_docs[i : i + batch_size]
-                vectors = embed_texts([item[1] for item in batch])
-                for (provider_id, _, doc_hash), vec in zip(batch, vectors):
-                    vec_literal = "[" + ",".join(f"{float(x):.6f}" for x in vec) + "]"
-                    cur.execute(
-                        """
-                        INSERT INTO provider_embeddings (provider_id, embedding, content_hash)
-                        VALUES (%s, %s::vector, %s)
-                        ON CONFLICT (provider_id) DO UPDATE SET
-                            embedding = EXCLUDED.embedding,
-                            content_hash = EXCLUDED.content_hash
-                        """,
-                        (provider_id, vec_literal, doc_hash),
-                    )
-                    embedded_count += 1
-
-        conn.commit()
-
-    return {"total": total, "embedded": embedded_count, "skipped": skipped_count}
+def bump_cache_epoch() -> str:
+    version = str(int(time.time()))
+    cache_set("sync:data_version", version, ttl_seconds=DATA_VERSION_TTL_SECONDS)
+    cache_delete("taxonomy:all_treatments")
+    logger.info("Bumped Redis sync:data_version to %s and cleared taxonomy cache", version)
+    return version
 
 
 def main() -> None:
-    local_json = os.getenv("CLINICS_SYNC_FILE", "").strip()
-    if local_json and os.path.exists(local_json):
-        with open(local_json, "r", encoding="utf-8") as f:
-            rows = _extract_page_items(json.load(f))
-    else:
-        rows = fetch_clinics_paginated()
+    parser = argparse.ArgumentParser(description="Sync PlacidWay clinics and pgvector embeddings")
+    parser.add_argument("--per-page", type=int, default=settings.clinics_sync_per_page)
+    parser.add_argument("--max-pages", type=int, default=0, help="0 means sync until empty page")
+    args = parser.parse_args()
 
-    stats = sync_clinics_daily(rows)
-    logger.info("Daily vector sync complete: %s", stats)
+    headers: Dict[str, str] = {}
+    if settings.clinics_sync_api_key:
+        headers["X-API-Key"] = settings.clinics_sync_api_key.strip()
+
+    total_synced = 0
+    page = 1
+
+    with httpx.Client(timeout=30.0, headers=headers) as client, psycopg.connect(settings.database_url) as conn:
+        while True:
+            if args.max_pages and page > args.max_pages:
+                break
+
+            records = _fetch_page(client, page=page, per_page=args.per_page)
+            if not records:
+                break
+
+            _upsert_batch(conn, records)
+            total_synced += len(records)
+            logger.info("Synced page %d (%d records, total %d)", page, len(records), total_synced)
+
+            if len(records) < args.per_page:
+                break
+            page += 1
+
+    new_version = bump_cache_epoch()
+    logger.info("Daily vector sync completed: %d providers (data_version=%s)", total_synced, new_version)
 
 
 if __name__ == "__main__":
