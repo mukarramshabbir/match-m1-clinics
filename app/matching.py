@@ -584,7 +584,7 @@ def match_clinics(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not exact_sorted and not exact_empty_reason:
         target = req_sub or req_treatment or query_text or "this query"
         dest = req_city or req_country
-        exact_empty_reason = (
+        exact_empty_reason = ( 
             f"No exact matches found for {target} in {dest}."
             if dest
             else f"No exact matches found for {target}."
