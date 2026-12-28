@@ -577,8 +577,9 @@ def match_clinics(payload: Dict[str, Any]) -> Dict[str, Any]:
         elif bucket == "relevant":
             relevant_list.append(item)
 
+    relevant_limit = max(1, int(getattr(settings, "relevant_results_limit", 10)))
     exact_sorted = sort_by_score_desc(exact_list)
-    relevant_sorted = sort_by_score_desc(relevant_list)
+    relevant_sorted = sort_by_score_desc(relevant_list, limit=relevant_limit)
 
     if not exact_sorted and not exact_empty_reason:
         target = req_sub or req_treatment or query_text or "this query"
