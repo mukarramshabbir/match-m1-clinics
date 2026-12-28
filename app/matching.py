@@ -1,6 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import logging
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import psycopg
@@ -10,6 +13,8 @@ from app.config import settings
 from app.llm import CATEGORIES, embed_texts, extract_intent_llm, rank_candidates_with_llm
 from app.treatments import get_treatment_taxonomy
 from app.weights import get_matching_weights
+
+logger = logging.getLogger("matching")
 
 AGREEMENT_SCORES: Dict[str, float] = {
     "placidway search anywhere": 100.0,
@@ -23,7 +28,6 @@ AGREEMENT_SCORES: Dict[str, float] = {
 
 VALID_MATCH_LEVELS = {"exact", "related_procedure", "same_country", "region", "exclude"}
 
-# Explicit condition -> preferred taxonomy overrides when LLM picks a generic bucket
 CONDITION_TAXONOMY_OVERRIDES: Dict[str, Tuple[str, Optional[str]]] = {
     "autism": ("Stem Cell Therapy", "Stem Cell Therapy for Autism"),
     "asd": ("Stem Cell Therapy", "Stem Cell Therapy for Autism"),
@@ -86,10 +90,19 @@ def sort_by_score_desc(items: List[Dict[str, Any]], limit: Optional[int] = None)
     return ordered[:limit] if limit is not None else ordered
 
 
+def _clean_center_name(name: str) -> str:
+    s = (name or "").strip()
+    if s.startswith('("') and s.endswith('")'):
+        s = s[2:-2].strip()
+    elif s.startswith("('") and s.endswith("')"):
+        s = s[2:-2].strip()
+    return s
+
+
 def _format_output_item(c: Dict[str, Any], fit_score: float) -> Dict[str, Any]:
     return {
         "id": c["id"],
-        "center_name": c["name"],
+        "center_name": _clean_center_name(c["name"]),
         "url": c["url"],
         "thumbnail": c["thumbnail"],
         "description": c["overview"],
@@ -152,7 +165,6 @@ def _apply_taxonomy_overrides(
         for s in subs:
             sub_lookup.setdefault(s.lower(), s)
 
-    # 1. Explicit condition overrides (e.g., autism -> stem cell therapy for autism)
     for cond, (preferred_cat, preferred_sub) in CONDITION_TAXONOMY_OVERRIDES.items():
         if re.search(r"(?<!\w)" + re.escape(cond) + r"(?!\w)", q_lower):
             matched_sub = None
@@ -174,7 +186,6 @@ def _apply_taxonomy_overrides(
                 intent["sub_treatment"] = {"value": matched_sub, "confidence": 0.96}
             return
 
-    # 2. Direct sub-treatment match in query text
     req_sub_val = (intent["sub_treatment"].get("value") or "").strip()
     req_treat_val = (intent["treatment"].get("value") or "").strip()
 
@@ -201,10 +212,80 @@ def _get_cached_embedding(text: str) -> List[float]:
     return vec
 
 
+def _classify_candidate_deterministically(
+    c: Dict[str, Any],
+    intent: Dict[str, Any],
+    weights: Dict[str, float],
+    query_text: str = "",
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    req_treatment = (intent["treatment"].get("value") or "").strip()
+    req_sub = (intent["sub_treatment"].get("value") or "").strip()
+    req_city = (intent["city"].get("value") or "").strip()
+    req_country = (intent["country"].get("value") or "").strip()
+    q_lower = query_text.strip().lower()
+    no_location = not req_city and not req_country
+
+    city = c["city"]
+    country = c["country"]
+    name_lower = _clean_center_name(c["name"]).lower()
+    overview_lower = (c["overview"] or "").lower()
+    t_lower = (c["treatments"] or "").lower()
+    c_score = float(c["content_score"])
+
+    name_match = bool(q_lower and len(q_lower) >= 3 and q_lower in name_lower)
+    city_match = bool(req_city and city and req_city.lower() in city.lower())
+    country_match = bool(req_country and country and req_country.lower() == country.lower())
+
+    if no_location:
+        l_score, l_level = 100.0, "exact"
+    elif city_match:
+        l_score, l_level = 100.0, "exact"
+    elif country_match:
+        l_score, l_level = 55.0 if req_city else 100.0, "same_country" if req_city else "exact"
+    else:
+        l_score, l_level = 30.0, "region"
+
+    sub_match = bool(
+        req_sub and (req_sub.lower() in t_lower or req_sub.lower() in overview_lower)
+    )
+    cat_match = bool(
+        req_treatment and (req_treatment.lower() in t_lower or req_treatment.lower() in overview_lower)
+    )
+
+    if sub_match:
+        t_score, t_kind = 100.0, "exact"
+    elif name_match:
+        t_score, t_kind = 95.0, "exact"
+    elif cat_match:
+        t_score, t_kind = 70.0 if not req_sub else 60.0, "category"
+    else:
+        t_score, t_kind = 35.0, "related_procedure"
+
+    is_exact_treatment = (t_kind == "exact") or (not req_sub and cat_match)
+    fit_score, _ = compute_fit_score(
+        t_score=t_score,
+        l_score=l_score,
+        c_score=c_score,
+        response_rate=c["response_rate"],
+        agreement_type=c["agreement_type"],
+        is_exact_or_category_match=is_exact_treatment or name_match,
+        weights=weights,
+    )
+
+    item = _format_output_item(c, fit_score)
+
+    if (name_match or is_exact_treatment) and l_level == "exact":
+        return "exact", item
+    if t_score >= 60.0 or l_level in ("exact", "same_country"):
+        return "relevant", item
+    return None, item
+
+
 def _score_deterministically(
     candidates: List[Dict[str, Any]],
     intent: Dict[str, Any],
     weights: Dict[str, float],
+    query_text: str = "",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[str]]:
     req_treatment = (intent["treatment"].get("value") or "").strip()
     req_sub = (intent["sub_treatment"].get("value") or "").strip()
@@ -215,170 +296,206 @@ def _score_deterministically(
     relevant_list: List[Dict[str, Any]] = []
 
     for c in candidates:
-        city = c["city"]
-        country = c["country"]
-        c_score = float(c["content_score"])
-        t_lower = (c["treatments"] or "").lower()
-
-        city_match = bool(req_city and city and req_city.lower() == city.lower())
-        country_match = bool(req_country and country and req_country.lower() == country.lower())
-
-        if city_match:
-            l_score, l_level = 100.0, "exact"
-        elif country_match:
-            l_score, l_level = 55.0, "same_country"
-        else:
-            l_score, l_level = 30.0, "region"
-
-        cat_match = bool(req_treatment and req_treatment.lower() in t_lower)
-        if req_sub and req_sub.lower() in t_lower:
-            t_score, t_kind = 100.0, "exact"
-        elif cat_match:
-            t_score, t_kind = 60.0, "category"
-        else:
-            t_score, t_kind = 35.0, "related_procedure"
-
-        is_exact_treatment = (t_kind == "exact") or (not req_sub and bool(req_treatment) and t_score >= 60.0)
-        fit_score, _ = compute_fit_score(
-            t_score=t_score,
-            l_score=l_score,
-            c_score=c_score,
-            response_rate=c["response_rate"],
-            agreement_type=c["agreement_type"],
-            is_exact_or_category_match=is_exact_treatment,
-            weights=weights,
-        )
-
-        item = _format_output_item(c, fit_score)
-        if is_exact_treatment and (l_level == "exact" or (not req_city and country_match)):
+        bucket, item = _classify_candidate_deterministically(c, intent, weights, query_text=query_text)
+        if bucket == "exact":
             exact_list.append(item)
-        elif t_score >= 60.0 or l_level in ("exact", "same_country"):
+        elif bucket == "relevant":
             relevant_list.append(item)
 
     exact_empty_reason = None
     if not exact_list:
-        target = req_sub or req_treatment or "this treatment"
-        dest = req_city or req_country or "your destination"
-        exact_empty_reason = f"No exact matches found for {target} in {dest}."
+        target = req_sub or req_treatment or query_text or "this query"
+        dest = req_city or req_country
+        exact_empty_reason = (
+            f"No exact matches found for {target} in {dest}."
+            if dest
+            else f"No exact matches found for {target}."
+        )
 
     return exact_list, relevant_list, exact_empty_reason
 
 
-def _prerank(candidates, intent):
-    sub = (intent["sub_treatment"].get("value") or "").lower()
-    treat = (intent["treatment"].get("value") or "").lower()
-    city = (intent["city"].get("value") or "").lower()
-    country = (intent["country"].get("value") or "").lower()
-
-    def key(c):
-        t = c["treatments"].lower()
-        return (
-            bool(sub) and sub in t,
-            bool(treat) and treat in t,
-            bool(city) and c["city"].lower() == city,
-            bool(country) and c["country"].lower() == country,
-            c["content_score"],
-        )
-
-    return sorted(candidates, key=key, reverse=True)
-
-
 def match_clinics(payload: Dict[str, Any]) -> Dict[str, Any]:
+    t0 = time.perf_counter()
     data_version = _get_data_version()
     weights = get_matching_weights()
     weights_hash = _weights_digest(weights)
 
     payload_digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
-    cache_key = f"match_v5:{data_version}:{weights_hash}:{payload_digest}"
+    cache_key = f"match_v7:{data_version}:{weights_hash}:{payload_digest}"
     cached = cache_get(cache_key)
     if isinstance(cached, dict):
         return cached
 
     query_text = (payload.get("query") or "").strip()
 
-    with psycopg.connect(settings.database_url) as conn:
+    with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
         with conn.cursor() as cur:
             categories, cities, countries = _load_catalog_options(cur, data_version)
 
-            if query_text:
-                intent = extract_intent_llm(
-                    query=query_text,
-                    categories=categories,
-                    cities=cities,
-                    countries=countries,
-                )
-            else:
+        t_llm_start = time.perf_counter()
+        stage_timeout = float(getattr(settings, "llm_stage_timeout_seconds", 15.0))
+        if query_text:
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    intent_fut = pool.submit(
+                        extract_intent_llm,
+                        query=query_text,
+                        categories=categories,
+                        cities=cities,
+                        countries=countries,
+                    )
+                    vec_fut = pool.submit(_get_cached_embedding, query_text)
+                    intent = intent_fut.result(timeout=stage_timeout)
+                    q_vec = vec_fut.result(timeout=stage_timeout)
+            except Exception as exc:
+                logger.warning("Intent/embedding stage failed or timed out, using fallback: %s", exc)
                 intent = {
-                    "treatment": {"value": payload.get("treatment"), "confidence": 1.0 if payload.get("treatment") else 0.0},
-                    "sub_treatment": {"value": payload.get("sub_treatment"), "confidence": 1.0 if payload.get("sub_treatment") else 0.0},
-                    "city": {"value": payload.get("city"), "confidence": 1.0 if payload.get("city") else 0.0},
-                    "country": {"value": payload.get("country"), "confidence": 1.0 if payload.get("country") else 0.0},
+                    "treatment": {"value": None, "confidence": 0.0},
+                    "sub_treatment": {"value": None, "confidence": 0.0},
+                    "city": {"value": None, "confidence": 0.0},
+                    "country": {"value": None, "confidence": 0.0},
                     "budget": {"value": None, "confidence": 0.0},
                     "timing": {"value": None, "confidence": 0.0},
                     "language": {"value": payload.get("language") or "en", "confidence": 1.0},
                 }
+                q_vec = _get_cached_embedding(query_text)
+        else:
+            intent = {
+                "treatment": {"value": payload.get("treatment"), "confidence": 1.0 if payload.get("treatment") else 0.0},
+                "sub_treatment": {"value": payload.get("sub_treatment"), "confidence": 1.0 if payload.get("sub_treatment") else 0.0},
+                "city": {"value": payload.get("city"), "confidence": 1.0 if payload.get("city") else 0.0},
+                "country": {"value": payload.get("country"), "confidence": 1.0 if payload.get("country") else 0.0},
+                "budget": {"value": None, "confidence": 0.0},
+                "timing": {"value": None, "confidence": 0.0},
+                "language": {"value": payload.get("language") or "en", "confidence": 1.0},
+            }
+            embed_query = " ".join(
+                x
+                for x in (
+                    intent["treatment"].get("value"),
+                    intent["sub_treatment"].get("value"),
+                    intent["city"].get("value"),
+                    intent["country"].get("value"),
+                )
+                if x
+            )
+            q_vec = _get_cached_embedding(embed_query or "clinic")
+        intent_embed_ms = (time.perf_counter() - t_llm_start) * 1000.0
 
-            _, subs_by_cat, parent_by_sub = get_treatment_taxonomy()
-            _apply_taxonomy_overrides(query_text, intent, categories, subs_by_cat, parent_by_sub)
+        _, subs_by_cat, parent_by_sub = get_treatment_taxonomy()
+        _apply_taxonomy_overrides(query_text, intent, categories, subs_by_cat, parent_by_sub)
 
-            req_treatment = (intent["treatment"].get("value") or "").strip()
-            req_sub = (intent["sub_treatment"].get("value") or "").strip()
-            req_city = (intent["city"].get("value") or "").strip()
-            req_country = (intent["country"].get("value") or "").strip()
+        req_treatment = (intent["treatment"].get("value") or "").strip()
+        req_sub = (intent["sub_treatment"].get("value") or "").strip()
+        req_city = (intent["city"].get("value") or "").strip()
+        req_country = (intent["country"].get("value") or "").strip()
 
-            embed_query = query_text or " ".join(x for x in (req_treatment, req_sub, req_city, req_country) if x)
-            q_vec = _get_cached_embedding(embed_query)
-            vec_literal = "[" + ",".join(f"{x:.6f}" for x in q_vec) + "]"
+        name_pattern = f"%{query_text}%" if len(query_text) >= 2 else ""
+        sub_pattern = f"%{req_sub}%" if req_sub else ""
+        treat_pattern = f"%{req_treatment}%" if req_treatment else ""
+        vec_literal = "[" + ",".join(f"{x:.6f}" for x in q_vec) + "]"
+        vec_fallback_limit = max(24, int(getattr(settings, "match_candidate_limit", 24)))
 
+        t_db_start = time.perf_counter()
+        with conn.cursor() as cur:
             cur.execute(
                 """
-                WITH filtered_providers AS (
+                WITH name_hits AS (
                     SELECT
-                        p.id,
-                        p.name,
-                        p.type,
-                        p.city,
-                        p.country,
-                        p.url,
-                        p.agreement_type,
-                        p.response_rate,
-                        p.thumbnail,
-                        p.overview,
-                        pe.embedding
+                        p.id, p.name, p.type, p.city, p.country, p.url,
+                        p.agreement_type, p.response_rate, p.thumbnail, p.overview,
+                        pe.embedding, 0 AS source_rank
                     FROM providers p
                     LEFT JOIN provider_embeddings pe ON pe.provider_id = p.id
-                    ORDER BY
-                        CASE
-                            WHEN %s <> '' AND LOWER(p.city) = LOWER(%s) THEN 0
-                            WHEN %s <> '' AND LOWER(p.country) = LOWER(%s) THEN 1
-                            ELSE 2
-                        END,
-                        (pe.embedding <=> %s::vector) ASC NULLS LAST
-                    LIMIT 100
+                    WHERE %s <> '' AND p.name ILIKE %s
+                ),
+                treatment_hits AS (
+                    SELECT DISTINCT ON (p.id)
+                        p.id, p.name, p.type, p.city, p.country, p.url,
+                        p.agreement_type, p.response_rate, p.thumbnail, p.overview,
+                        pe.embedding, 1 AS source_rank
+                    FROM providers p
+                    LEFT JOIN provider_embeddings pe ON pe.provider_id = p.id
+                    LEFT JOIN provider_treatments pt ON pt.provider_id = p.id
+                    WHERE (
+                        (%s <> '' AND (pt.treatment_name ILIKE %s OR p.overview ILIKE %s))
+                        OR (%s <> '' AND (pt.treatment_name ILIKE %s OR p.overview ILIKE %s))
+                    )
+                ),
+                location_hits AS (
+                    SELECT
+                        p.id, p.name, p.type, p.city, p.country, p.url,
+                        p.agreement_type, p.response_rate, p.thumbnail, p.overview,
+                        pe.embedding, 2 AS source_rank
+                    FROM providers p
+                    LEFT JOIN provider_embeddings pe ON pe.provider_id = p.id
+                    WHERE (
+                        (%s <> '' AND LOWER(p.city) LIKE LOWER(%s))
+                        OR (%s <> '' AND LOWER(p.country) = LOWER(%s))
+                    )
+                ),
+                nearest_vec AS (
+                    SELECT
+                        p.id, p.name, p.type, p.city, p.country, p.url,
+                        p.agreement_type, p.response_rate, p.thumbnail, p.overview,
+                        pe.embedding, 3 AS source_rank
+                    FROM providers p
+                    LEFT JOIN provider_embeddings pe ON pe.provider_id = p.id
+                    ORDER BY (pe.embedding <=> %s::vector) ASC NULLS LAST
+                    LIMIT %s
+                ),
+                combined AS (
+                    SELECT * FROM name_hits
+                    UNION ALL
+                    SELECT * FROM treatment_hits
+                    UNION ALL
+                    SELECT * FROM location_hits
+                    UNION ALL
+                    SELECT * FROM nearest_vec
+                ),
+                pool AS (
+                    SELECT DISTINCT ON (id)
+                        id, name, type, city, country, url, agreement_type,
+                        response_rate, thumbnail, overview, embedding
+                    FROM combined
+                    ORDER BY id, source_rank ASC
                 )
                 SELECT
-                    fp.id,
-                    fp.name,
-                    fp.type,
-                    fp.city,
-                    fp.country,
-                    fp.url,
-                    fp.agreement_type,
-                    fp.response_rate,
-                    fp.thumbnail,
-                    fp.overview,
+                    pool.id,
+                    pool.name,
+                    pool.type,
+                    pool.city,
+                    pool.country,
+                    pool.url,
+                    pool.agreement_type,
+                    pool.response_rate,
+                    pool.thumbnail,
+                    pool.overview,
                     COALESCE(string_agg(DISTINCT pt.treatment_name, ', '), '') AS treatments,
-                    GREATEST(0.0, LEAST(100.0, (1.0 - (fp.embedding <=> %s::vector)) * 100.0)) AS content_score
-                FROM filtered_providers fp
-                LEFT JOIN provider_treatments pt ON pt.provider_id = fp.id
+                    CASE
+                        WHEN pool.embedding IS NULL THEN 50.0
+                        ELSE GREATEST(0.0, LEAST(100.0, (1.0 - (pool.embedding <=> %s::vector)) * 100.0))
+                    END AS content_score
+                FROM pool
+                LEFT JOIN provider_treatments pt ON pt.provider_id = pool.id
                 GROUP BY
-                    fp.id, fp.name, fp.type, fp.city, fp.country, fp.url,
-                    fp.agreement_type, fp.response_rate, fp.thumbnail, fp.overview, fp.embedding
+                    pool.id, pool.name, pool.type, pool.city, pool.country, pool.url,
+                    pool.agreement_type, pool.response_rate, pool.thumbnail, pool.overview, pool.embedding
                 ORDER BY content_score DESC NULLS LAST
                 """,
-                (req_city, req_city, req_country, req_country, vec_literal, vec_literal),
+                (
+                    name_pattern, name_pattern,
+                    sub_pattern, sub_pattern, sub_pattern,
+                    treat_pattern, treat_pattern, treat_pattern,
+                    req_city, f"%{req_city}%",
+                    req_country, req_country,
+                    vec_literal, vec_fallback_limit,
+                    vec_literal,
+                ),
             )
             rows = cur.fetchall()
+        db_ms = (time.perf_counter() - t_db_start) * 1000.0
 
     candidates = [
         {
@@ -399,16 +516,25 @@ def match_clinics(payload: Dict[str, Any]) -> Dict[str, Any]:
     ]
     by_id = {c["id"]: c for c in candidates}
 
+    # Only send the top slice to the LLM reranker for speed; score the rest deterministically
+    rank_pool = candidates[: max(1, int(getattr(settings, "rank_llm_max_candidates", 12)))]
+
     llm_query = query_text or " ".join(x for x in (req_treatment, req_sub, req_city, req_country) if x)
-    llm_result = rank_candidates_with_llm(query=llm_query, intent=intent, candidates=candidates)
+    t_rank_start = time.perf_counter()
+    try:
+        llm_result = rank_candidates_with_llm(query=llm_query, intent=intent, candidates=rank_pool)
+    except Exception as exc:
+        logger.warning("LLM ranking timed out or failed, falling back to deterministic scoring: %s", exc)
+        llm_result = None
+    rank_ms = (time.perf_counter() - t_rank_start) * 1000.0
 
     exact_list: List[Dict[str, Any]] = []
     relevant_list: List[Dict[str, Any]] = []
     exact_empty_reason: Optional[str] = None
+    seen_ids = set()
 
     if llm_result is not None and llm_result.decisions:
         exact_empty_reason = llm_result.exact_empty_reason
-        seen_ids = set()
 
         for dec in llm_result.decisions:
             cid = str(dec.id)
@@ -441,15 +567,27 @@ def match_clinics(payload: Dict[str, Any]) -> Dict[str, Any]:
             else:
                 relevant_list.append(item)
 
-        if not exact_list and not exact_empty_reason:
-            target = req_sub or req_treatment or "this treatment"
-            dest = req_city or req_country or "your destination"
-            exact_empty_reason = f"No exact matches found for {target} in {dest}."
-    else:
-        exact_list, relevant_list, exact_empty_reason = _score_deterministically(candidates, intent, weights)
+    # Deterministically score any remaining candidates from PostgreSQL not handled by the LLM slice
+    for c in candidates:
+        if c["id"] in seen_ids:
+            continue
+        bucket, item = _classify_candidate_deterministically(c, intent, weights, query_text=query_text)
+        if bucket == "exact":
+            exact_list.append(item)
+        elif bucket == "relevant":
+            relevant_list.append(item)
 
     exact_sorted = sort_by_score_desc(exact_list)
-    relevant_sorted = sort_by_score_desc(relevant_list, limit=10)
+    relevant_sorted = sort_by_score_desc(relevant_list)
+
+    if not exact_sorted and not exact_empty_reason:
+        target = req_sub or req_treatment or query_text or "this query"
+        dest = req_city or req_country
+        exact_empty_reason = (
+            f"No exact matches found for {target} in {dest}."
+            if dest
+            else f"No exact matches found for {target}."
+        )
 
     result = {
         "intent": intent,
@@ -458,4 +596,17 @@ def match_clinics(payload: Dict[str, Any]) -> Dict[str, Any]:
         "exact_empty_reason": exact_empty_reason,
     }
     cache_set(cache_key, result, settings.match_cache_ttl_seconds)
+
+    total_ms = (time.perf_counter() - t0) * 1000.0
+    logger.info(
+        "match_clinics timing: intent_embed=%.1fms db=%.1fms rank=%.1fms total=%.1fms candidates=%d ranked=%d exact=%d relevant=%d",
+        intent_embed_ms,
+        db_ms,
+        rank_ms,
+        total_ms,
+        len(candidates),
+        len(rank_pool),
+        len(exact_sorted),
+        len(relevant_sorted),
+    )
     return result

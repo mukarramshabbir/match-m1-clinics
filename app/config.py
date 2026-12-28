@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     treatments_cache_ttl_seconds: int = 3600
 
     match_cache_ttl_seconds: int = 900
+    match_candidate_limit: int = 80
+    rank_llm_max_candidates: int = 80
+    llm_stage_timeout_seconds: float = 15.0
 
 
 settings = Settings()

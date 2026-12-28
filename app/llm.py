@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from google import genai
 from google.genai import types
+from pydantic import BaseModel, Field
 from rapidfuzz import fuzz, process
 
 from app.config import settings
@@ -44,14 +45,22 @@ CATEGORIES = [
 ]
 
 
+def _clean_str(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned if cleaned else None
+
+
 def match_to_canonical(
     value: Optional[str],
     options: List[str],
     cutoff: int = 75,
 ) -> Tuple[Optional[str], float]:
-    if not value or not options:
+    cleaned = _clean_str(value)
+    if not cleaned or not options:
         return None, 0.0
-    result = process.extractOne(value, options, scorer=fuzz.WRatio, score_cutoff=cutoff)
+    result = process.extractOne(cleaned, options, scorer=fuzz.WRatio, score_cutoff=cutoff)
     if not result:
         return None, 0.0
     matched, score, _ = result
@@ -64,14 +73,15 @@ def _normalize_sub_treatment(
     sub_treatments: List[str],
     min_confidence: float = 0.75,
 ) -> Dict[str, Any]:
-    if not val or llm_conf < 0.70 or not sub_treatments:
+    cleaned = _clean_str(val)
+    if not cleaned or llm_conf < 0.70 or not sub_treatments:
         return {"value": None, "confidence": 0.0}
 
-    matched, match_conf = match_to_canonical(val, sub_treatments, cutoff=85)
+    matched, match_conf = match_to_canonical(cleaned, sub_treatments, cutoff=85)
     if not matched:
         return {"value": None, "confidence": 0.0}
 
-    val_tokens = {t for t in val.lower().split() if len(t) > 3}
+    val_tokens = {t for t in cleaned.lower().split() if len(t) > 3}
     matched_tokens = {t for t in matched.lower().split() if len(t) > 3}
     if val_tokens and matched_tokens and not (val_tokens & matched_tokens) and match_conf < 0.90:
         return {"value": None, "confidence": 0.0}
@@ -83,9 +93,15 @@ def _normalize_sub_treatment(
     }
 
 
-def _fallback_intent(query: str, categories: List[str], cities: List[str], countries: List[str]) -> Dict[str, Any]:
-    q_lower = query.lower()
-    treatment, t_conf = match_to_canonical(query, categories, cutoff=70)
+def _fallback_intent(
+    query: str,
+    categories: List[str],
+    cities: List[str],
+    countries: List[str],
+) -> Dict[str, Any]:
+    q_clean = _clean_str(query) or ""
+    q_lower = q_clean.lower()
+    treatment, t_conf = match_to_canonical(q_clean, categories, cutoff=70)
     city = next((c for c in cities if c and c.lower() in q_lower), None)
     country = next((c for c in countries if c and c.lower() in q_lower), None)
     lang = "es" if any(w in q_lower.split() for w in ("de", "en", "para", "clinica", "tratamiento")) else "en"
@@ -120,7 +136,7 @@ def extract_intent_llm(
     prompt = (
         "Extract medical tourism search intent as JSON with keys: "
         "treatment, sub_treatment, city, country, budget, timing, language. "
-        "Each key must map to {\"value\": string|null, \"confidence\": number 0..1}. "
+        'Each key must map to {"value": string|null, "confidence": number 0..1}. '
         "Only set sub_treatment if the user explicitly asks for a specific procedure/sub-specialty. "
         f"Allowed treatment categories: {cats}\n"
         f"Query: {query}"
@@ -135,7 +151,7 @@ def extract_intent_llm(
                 temperature=0.0,
             ),
         )
-        raw_text = (resp.text or "{}").strip()
+        raw_text = (_clean_str(getattr(resp, "text", None)) or "{}")
         data = json.loads(raw_text)
         if not isinstance(data, dict):
             return _fallback_intent(query, cats, city_opts, country_opts)
@@ -149,11 +165,15 @@ def extract_intent_llm(
         ("country", country_opts),
     ):
         item = data.get(field) if isinstance(data.get(field), dict) else {}
-        val = item.get("value")
-        llm_conf = float(item.get("confidence") or 0.0)
+        val = _clean_str(item.get("value"))
+        try:
+            llm_conf = float(item.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            llm_conf = 0.0
+
         if allowed:
-            if field == "country":
-                val = COUNTRY_ALIASES.get(val.strip().lower(), val)
+            if field == "country" and val:
+                val = COUNTRY_ALIASES.get(val.lower(), val)
             matched, match_conf = match_to_canonical(val, allowed, cutoff=72)
             final_conf = round(min(llm_conf, match_conf), 2) if matched else 0.0
             data[field] = {
@@ -162,32 +182,44 @@ def extract_intent_llm(
             }
         else:
             data[field] = {
-                "value": val if isinstance(val, str) and val.strip() else None,
+                "value": val,
                 "confidence": round(llm_conf, 2) if val else 0.0,
             }
 
     sub_item = data.get("sub_treatment") if isinstance(data.get("sub_treatment"), dict) else {}
+    try:
+        sub_conf = float(sub_item.get("confidence") or 0.0)
+    except (TypeError, ValueError):
+        sub_conf = 0.0
     data["sub_treatment"] = _normalize_sub_treatment(
         sub_item.get("value"),
-        float(sub_item.get("confidence") or 0.0),
+        sub_conf,
         subs,
     )
 
     for field in ("budget", "timing"):
         item = data.get(field)
         if not isinstance(item, dict):
-            data[field] = {"value": item if isinstance(item, str) else None, "confidence": 0.0}
+            data[field] = {"value": _clean_str(item), "confidence": 0.0}
         else:
+            try:
+                conf = float(item.get("confidence") or 0.0)
+            except (TypeError, ValueError):
+                conf = 0.0
             data[field] = {
-                "value": item.get("value"),
-                "confidence": float(item.get("confidence") or 0.0),
+                "value": _clean_str(item.get("value")),
+                "confidence": conf,
             }
 
     lang_item = data.get("language") if isinstance(data.get("language"), dict) else {}
-    lang_val = lang_item.get("value") or "en"
+    lang_val = _clean_str(lang_item.get("value")) or "en"
+    try:
+        lang_conf = float(lang_item.get("confidence") or 0.8)
+    except (TypeError, ValueError):
+        lang_conf = 0.8
     data["language"] = {
         "value": lang_val,
-        "confidence": float(lang_item.get("confidence") or 0.8),
+        "confidence": lang_conf,
     }
 
     return data
@@ -203,15 +235,12 @@ def embed_texts(texts: List[str]) -> List[List[float]]:
     for text in texts:
         resp = _client.models.embed_content(
             model=settings.gemini_embed_model,
-            contents=text,
+            contents=text or "",
             config=types.EmbedContentConfig(output_dimensionality=settings.embedding_dim),
         )
         emb = resp.embeddings[0].values
         vectors.append([float(x) for x in emb])
     return vectors
-
-
-from pydantic import BaseModel, Field
 
 
 class RankedClinicDecision(BaseModel):
@@ -221,8 +250,6 @@ class RankedClinicDecision(BaseModel):
     )
     treatment_score: float = Field(description="0 to 100 clinical relevance score for the user's exact query.")
     location_score: float = Field(description="0 to 100 location match score.")
-    #reasons: List[str] = Field(description="1 to 3 concise, factual reasons why this clinic matches or differs.")
-    #difference: Optional[str] = Field(default=None, description="Short note if not an exact match, else null.")
 
 
 class LLMRankingResult(BaseModel):
@@ -260,7 +287,7 @@ Patient Query: {query}
 Extracted Intent: {json.dumps(intent)}
 
 Classification rules:
-- "exact": The clinic genuinely offers the requested treatment/condition AND is in the requested city (or country if no city was specified).
+- "exact": The clinic genuinely offers the requested treatment/condition AND matches the requested location (or ANY location if both city and country are null).
 - "related_procedure": Right location, related specialty (e.g., neurology/stem cell/rehab for autism), not an exact treatment match.
 - "same_country": Offers the treatment in the same country, different city.
 - "region": Relevant treatment in another country.
